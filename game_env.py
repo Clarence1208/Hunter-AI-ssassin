@@ -2,6 +2,8 @@
 Hunter Assassin Game Environment - RL Ready
 Provides Gym-like interface for reinforcement learning
 """
+import os
+
 import arcade
 import numpy as np
 import random
@@ -34,16 +36,26 @@ class HunterAssassinEnv(arcade.Window):
         - Distance to nearest enemy: small positive reward for getting closer
     """
     
-    def __init__(self, render_mode: bool = True):
+    def __init__(self, render_mode: bool = True, speed_multiplier: Optional[float] = None):
         """
         Initialize the game environment.
         
         Args:
             render_mode: If True, render the game. If False, run headless for training.
+            speed_multiplier: Global speed multiplier (ignored when render_mode is True)
         """
         super().__init__(config.SCREEN_WIDTH, config.SCREEN_HEIGHT, 
                         config.SCREEN_TITLE, visible=render_mode)
         self.render_mode = render_mode
+        
+        configured_speed = speed_multiplier if speed_multiplier is not None else getattr(config, "GAME_SPEED", 1.0)
+        try:
+            configured_speed = float(configured_speed)
+        except (TypeError, ValueError):
+            configured_speed = 1.0
+        if configured_speed <= 0:
+            configured_speed = 1.0
+        self.speed_multiplier = 1.0 if render_mode else configured_speed
         
         # Set background color
         arcade.set_background_color(arcade.color.BLACK)
@@ -179,6 +191,8 @@ class HunterAssassinEnv(arcade.Window):
         }
         
         # Execute action
+        speed_scale = max(0.1, self.speed_multiplier)
+        
         if action in config.ACTIONS:
             dx, dy = config.ACTIONS[action]
             
@@ -187,8 +201,14 @@ class HunterAssassinEnv(arcade.Window):
                 self.game_started = True
             
             if self.player:
-                self.player.move(dx, dy, list(self.obstacles), 
-                               config.SCREEN_WIDTH, config.SCREEN_HEIGHT)
+                self.player.move(
+                    dx,
+                    dy,
+                    list(self.obstacles),
+                    config.SCREEN_WIDTH,
+                    config.SCREEN_HEIGHT,
+                    step_scale=speed_scale,
+                )
         
         # Update enemies and collect bullets (only if game has started)
         if self.game_started:
@@ -197,7 +217,7 @@ class HunterAssassinEnv(arcade.Window):
                     bullet = enemy.update_ai(
                         self.player, 
                         list(self.obstacles),
-                        1.0,  # delta_time
+                        speed_scale,
                         self.grid_width,
                         self.grid_height,
                         self.tile_size
@@ -208,7 +228,7 @@ class HunterAssassinEnv(arcade.Window):
         # Update bullets
         bullets_to_remove = []
         for bullet in self.bullets:
-            should_remove = bullet.update(list(self.obstacles))
+            should_remove = bullet.update(list(self.obstacles), speed_multiplier=speed_scale)
             if should_remove:
                 bullets_to_remove.append(bullet)
         
@@ -283,11 +303,14 @@ class HunterAssassinEnv(arcade.Window):
                 - Ray cast distances (NUM_RAYS)
                 - Player position (x, y normalized)
                 - Player alive status (1 or 0)
+                - Bullet information (top 3 closest bullets)
                 - For each enemy (up to NUM_ENEMIES):
                     - Relative position (x, y)
                     - Distance
                     - Alive status
                     - Alerted status
+                    - Facing direction (cos, sin of angle)
+                    - Player visibility (can enemy see player)
         """
         obs = []
         
@@ -312,7 +335,11 @@ class HunterAssassinEnv(arcade.Window):
             obs.extend([1.0] * config.NUM_RAYS)  # Max distance
             obs.extend([0.0, 0.0, 0.0])  # Position and alive status
         
-        # Enemy information
+        # HIGH PRIORITY: Bullet detection radar (top 3 closest bullets)
+        bullet_obs = self._get_bullet_observations(max_bullets=3)
+        obs.extend(bullet_obs)
+        
+        # Enemy information (enhanced with vision cone awareness)
         enemy_list = list(self.enemies)
         num_enemies = getattr(config, 'NUM_GUARDS', getattr(config, 'NUM_ENEMIES', len(enemy_list)))
         for i in range(num_enemies):
@@ -326,20 +353,71 @@ class HunterAssassinEnv(arcade.Window):
                                           enemy.center_x, enemy.center_y)
                     norm_distance = min(distance / config.SCREEN_WIDTH, 1.0)
                     
+                    # HIGH PRIORITY: Enemy vision cone awareness
+                    facing_x = math.cos(math.radians(enemy.vision_angle))
+                    facing_y = math.sin(math.radians(enemy.vision_angle))
+                    is_visible = 1.0 if enemy.can_see_player else 0.0
+                    
                     obs.extend([
                         rel_x,
                         rel_y,
                         norm_distance,
                         1.0 if enemy.alive else 0.0,
-                        1.0 if enemy.state in ["chase", "alert"] else 0.0
+                        1.0 if enemy.state in ["chase", "alert"] else 0.0,
+                        facing_x,     # Direction enemy is facing (X component)
+                        facing_y,     # Direction enemy is facing (Y component)
+                        is_visible    # Is player visible to this enemy
                     ])
                 else:
-                    obs.extend([0.0, 0.0, 1.0, 0.0, 0.0])
+                    obs.extend([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
             else:
                 # Padding for missing enemies
-                obs.extend([0.0, 0.0, 1.0, 0.0, 0.0])
+                obs.extend([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
         
         return np.array(obs, dtype=np.float32)
+    
+    def _get_bullet_observations(self, max_bullets: int = 3) -> List[float]:
+        """
+        Get information about the nearest bullets.
+
+        Args:
+            max_bullets: Maximum number of bullets to track
+            
+        Returns:
+            List of floats containing [rel_x, rel_y, norm_distance] for each bullet
+        """
+        if not self.player or not self.player.alive:
+            return [0.0] * (max_bullets * 3)
+        
+        # Find all active bullets and their distances
+        bullet_data = []
+        for bullet in self.bullets:
+            if bullet.active:
+                dist = get_distance(
+                    self.player.center_x, self.player.center_y,
+                    bullet.center_x, bullet.center_y
+                )
+                bullet_data.append((dist, bullet))
+        
+        # Sort by distance (closest first)
+        bullet_data.sort(key=lambda x: x[0])
+        
+        # Build observation
+        obs = []
+        for i in range(max_bullets):
+            if i < len(bullet_data):
+                dist, bullet = bullet_data[i]
+                # Relative position (normalized)
+                rel_x = (bullet.center_x - self.player.center_x) / config.SCREEN_WIDTH
+                rel_y = (bullet.center_y - self.player.center_y) / config.SCREEN_HEIGHT
+                # Normalized distance
+                norm_dist = min(dist / config.SCREEN_WIDTH, 1.0)
+                obs.extend([rel_x, rel_y, norm_dist])
+            else:
+                # No bullet in this slot
+                obs.extend([0.0, 0.0, 1.0])
+        
+        return obs
     
     def _get_min_enemy_distance(self) -> float:
         """Get distance to nearest alive enemy."""
@@ -357,8 +435,16 @@ class HunterAssassinEnv(arcade.Window):
     def _generate_json_map(self):
         """Generate map from JSON file."""
         from map_loader import load_map
-        
-        map_data = load_map(config.JSON_MAP_PATH)
+
+        map_path = config.JSON_MAP_PATH
+        abs_path = os.path.abspath(map_path)
+        print(f"[DEBUG] Loading map from: {map_path}")
+        print(f"[DEBUG] Absolute path: {abs_path}")
+        print(f"[DEBUG] File exists: {os.path.exists(abs_path)}")
+
+        map_data = load_map(map_path)
+
+        print(f"[DEBUG] Map loaded - Size: {map_data.size}, Guards: {len(map_data.guards)}")
         
         # Update grid dimensions from map
         self.grid_width = map_data.size[0]
@@ -678,7 +764,8 @@ class HunterAssassinEnv(arcade.Window):
         # Update point-and-click movement first
         if self.player.target_position and not self.player.is_attacking:
             self.player.update_movement(list(self.obstacles), 
-                                       config.SCREEN_WIDTH, config.SCREEN_HEIGHT)
+                                       config.SCREEN_WIDTH, config.SCREEN_HEIGHT,
+                                       speed_multiplier=self.speed_multiplier)
         
         # Update idle animation if not moving and not attacking
         if not self.player.target_position and not self.player.is_attacking:
@@ -750,10 +837,17 @@ class HunterAssassinEnv(arcade.Window):
             )
     
     def get_observation_space_size(self) -> int:
-        """Get size of observation vector."""
-        # Rays + player info + enemy info
+        """
+        Get size of observation vector.
+        
+        Breakdown:
+        - NUM_RAYS: ray cast distances
+        - 3: player info (x, y, alive)
+        - 9: bullet info (3 bullets * 3 values each)
+        - num_enemies * 8: enemy info (8 values per enemy)
+        """
         num_enemies = getattr(config, 'NUM_GUARDS', getattr(config, 'NUM_ENEMIES', len(self.enemies) if hasattr(self, 'enemies') else 5))
-        return config.NUM_RAYS + 3 + (num_enemies * 5)
+        return config.NUM_RAYS + 3 + 9 + (num_enemies * 8)
     
     def get_action_space_size(self) -> int:
         """Get number of discrete actions."""

@@ -57,7 +57,7 @@ OBSTACLE_MAX_SIZE = 120
 
 # Map layout settings
 USE_JSON_MAP = True  # Use JSON map loader
-JSON_MAP_PATH = "data/level_easy.json"
+JSON_MAP_PATH = "data/level1.json"
 WALL_COLOR = (60, 60, 70)  # Dark blue-gray for walls
 FLOOR_COLOR = (40, 40, 45)  # Very dark gray for floor
 OBJECTIVE_COLOR = (255, 215, 0)  # Gold for objectives

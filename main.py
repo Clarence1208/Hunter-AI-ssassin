@@ -12,8 +12,12 @@ Usage:
 import arcade
 import argparse
 import numpy as np
+from pathlib import Path
+from typing import Optional, List, Union
+
 from game_env import HunterAssassinEnv
 import config
+from agent import train_agent, test_agent
 
 
 def play_game(render: bool = True):
@@ -162,38 +166,185 @@ def test_rl_interface():
     print("="*60 + "\n")
 
 
-def main():
-    """Main entry point with command line argument parsing."""
-    parser = argparse.ArgumentParser(description="Hunter Assassin Game - RL Ready")
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Hunter Assassin - Game launcher and RL utilities",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
     parser.add_argument(
         "--mode",
         type=str,
         default="play",
         choices=["play", "demo", "test"],
-        help="Game mode: play (manual), demo (random actions), or test (RL interface test)"
+        help="Game mode: play (manual), demo (random actions), or test (RL interface walkthrough)",
     )
     parser.add_argument(
         "--no-render",
         action="store_true",
-        help="Run without rendering (headless mode)"
+        help="Run without rendering (headless mode)",
     )
     parser.add_argument(
         "--episodes",
         type=int,
         default=3,
-        help="Number of episodes for demo mode"
+        help="Number of episodes for demo mode",
     )
-    
-    args = parser.parse_args()
-    
+
+    subparsers = parser.add_subparsers(dest="command", help="Additional commands")
+
+    train_parser = subparsers.add_parser(
+        "train",
+        help="Train the Simple Q-learning agent",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    train_parser.add_argument(
+        "episodes",
+        nargs="?",
+        type=int,
+        default=100,
+        help="number of training episodes to run",
+    )
+    train_parser.add_argument(
+        "--render",
+        action="store_true",
+        help="enable rendering during training (slower)",
+    )
+    train_parser.add_argument(
+        "--model",
+        type=str,
+        default="trained_agent.pkl",
+        metavar="PATH",
+        help="file used to persist the trained agent",
+    )
+    train_parser.add_argument(
+        "--no-model",
+        action="store_true",
+        help="do not load/save the agent to disk",
+    )
+    train_parser.add_argument(
+        "--auto-save",
+        action="store_true",
+        help="persist the agent automatically after each episode",
+    )
+    train_parser.add_argument(
+        "--speed",
+        type=float,
+        default=None,
+        metavar="MULTIPLIER",
+        help=f"override game speed multiplier when headless (default config.GAME_SPEED={getattr(config, 'GAME_SPEED', 1.0)})",
+    )
+    train_parser.add_argument(
+        "--skip-test-prompt",
+        action="store_true",
+        help="do not prompt to test the agent after training",
+    )
+
+    test_parser = subparsers.add_parser(
+        "test",
+        help="Evaluate a trained agent",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    test_parser.add_argument(
+        "episodes",
+        nargs="?",
+        type=int,
+        default=5,
+        help="number of test episodes to run",
+    )
+    test_parser.add_argument(
+        "--model",
+        type=str,
+        default="trained_agent.pkl",
+        metavar="PATH",
+        help="path to a saved agent",
+    )
+    test_parser.add_argument(
+        "--no-model",
+        action="store_true",
+        help="run with a fresh (untrained) agent",
+    )
+    test_parser.add_argument(
+        "--speed",
+        type=float,
+        default=None,
+        metavar="MULTIPLIER",
+        help=f"override game speed multiplier when headless (default config.GAME_SPEED={getattr(config, 'GAME_SPEED', 1.0)})",
+    )
+    test_parser.add_argument(
+        "--render",
+        action="store_true",
+        help="enable rendering during evaluation episodes",
+    )
+
+    return parser
+
+
+def _run_game(args: argparse.Namespace) -> None:
     render = not args.no_render
-    
-    if args.mode == "play":
+    mode = args.mode
+
+    if mode == "play":
         play_game(render=render)
-    elif args.mode == "demo":
+    elif mode == "demo":
         run_demo(num_episodes=args.episodes, render=render)
-    elif args.mode == "test":
+    elif mode == "test":
         test_rl_interface()
+    else:
+        raise SystemExit(f"Unknown game mode: {mode}")
+
+
+def _run_agent_training(args: argparse.Namespace) -> None:
+    model_path: Optional[Union[str, Path]] = None if args.no_model else args.model
+    auto_save = bool(args.auto_save)
+
+    if auto_save and model_path is None:
+        raise SystemExit("--auto-save requires specifying --model (or omit --no-model)")
+
+    configured_speed = args.speed if args.speed is not None else getattr(config, "GAME_SPEED", 1.0)
+    effective_speed = 1.0 if args.render else configured_speed
+
+    trained_agent = train_agent(
+        num_episodes=args.episodes,
+        render=args.render,
+        model_path=model_path,
+        auto_save=auto_save,
+        speed_multiplier=effective_speed,
+    )
+
+    if not args.skip_test_prompt:
+        response = input("\nTest the trained agent? (y/n): ").strip().lower()
+        if response in ("y", "yes"):
+            test_agent(
+                agent=trained_agent,
+                num_episodes=5,
+                model_path=model_path,
+                render=True,
+                speed_multiplier=1.0,
+            )
+
+
+def _run_agent_test(args: argparse.Namespace) -> None:
+    model_path: Optional[Union[str, Path]] = None if args.no_model else args.model
+    configured_speed = args.speed if args.speed is not None else getattr(config, "GAME_SPEED", 1.0)
+    effective_speed = 1.0 if args.render else configured_speed
+    test_agent(
+        num_episodes=args.episodes,
+        model_path=model_path,
+        render=args.render,
+        speed_multiplier=effective_speed,
+    )
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "train":
+        _run_agent_training(args)
+    elif args.command == "test":
+        _run_agent_test(args)
+    else:
+        _run_game(args)
 
 
 if __name__ == "__main__":

@@ -69,7 +69,7 @@ class Bullet:
         self.velocity_x = math.cos(angle_rad) * self.speed
         self.velocity_y = math.sin(angle_rad) * self.speed
     
-    def update(self, obstacles: List['Obstacle']) -> bool:
+    def update(self, obstacles: List['Obstacle'], speed_multiplier: float = 1.0) -> bool:
         """
         Update bullet position and check for collisions.
         
@@ -79,14 +79,15 @@ class Bullet:
         if not self.active:
             return True
         
-        self.age += 1
+        speed_multiplier = max(0.0, speed_multiplier)
+        self.age += speed_multiplier
         if self.age >= self.lifetime:
             self.active = False
             return True
         
         # Move bullet
-        new_x = self.center_x + self.velocity_x
-        new_y = self.center_y + self.velocity_y
+        new_x = self.center_x + self.velocity_x * speed_multiplier
+        new_y = self.center_y + self.velocity_y * speed_multiplier
         
         # Check screen boundaries
         if (new_x < 0 or new_x > config.SCREEN_WIDTH or 
@@ -207,7 +208,13 @@ class Player(arcade.SpriteSolidColor):
         self.path_waypoints = []
         self.current_waypoint_idx = 0
     
-    def update_movement(self, obstacles: List[Obstacle], screen_width: float, screen_height: float):
+    def update_movement(
+        self,
+        obstacles: List[Obstacle],
+        screen_width: float,
+        screen_height: float,
+        speed_multiplier: float = 1.0,
+    ):
         """
         Update pathfinding-based movement toward target.
         Follows waypoints from A* pathfinding algorithm.
@@ -246,15 +253,15 @@ class Player(arcade.SpriteSolidColor):
         dx = waypoint_x - self.center_x
         dy = waypoint_y - self.center_y
         
-        # Normalize and scale by speed
+        # Normalize and scale by speed (with multiplier)
         magnitude = math.sqrt(dx * dx + dy * dy)
         norm_dx = 0
         norm_dy = 0
         if magnitude > 0:
             norm_dx = dx / magnitude
             norm_dy = dy / magnitude
-            dx = norm_dx * self.speed
-            dy = norm_dy * self.speed
+            dx = norm_dx * self.speed * speed_multiplier
+            dy = norm_dy * self.speed * speed_multiplier
         
         # Calculate new position
         new_x = self.center_x + dx
@@ -290,37 +297,61 @@ class Player(arcade.SpriteSolidColor):
             self.clear_target()
             self.animated_sprite.update_animation(0, 0)
 
-    def move(self, dx: float, dy: float, obstacles: List[Obstacle],
-             screen_width: float, screen_height: float) -> bool:
-        """Déplacement discret, case par case."""
+    def move(
+        self,
+        dx: float,
+        dy: float,
+        obstacles: List[Obstacle],
+        screen_width: float,
+        screen_height: float,
+        step_scale: float = 1.0,
+    ) -> bool:
+        """Discrete tile movement with optional speed scaling."""
         if not self.alive or self.is_attacking:
             return False
 
         if dx == 0 and dy == 0:
             return False
 
-        step = config.TILE_SIZE  # Taille d'une case
-        new_x = self.center_x + dx * step
-        new_y = self.center_y + dy * step
+        step_scale = max(0.0, step_scale)
+        total_distance = config.TILE_SIZE * step_scale
+        if total_distance <= 0:
+            return False
 
-        # Vérifie collisions
-        for obstacle in obstacles:
-            closest_x = max(obstacle.left, min(new_x, obstacle.right))
-            closest_y = max(obstacle.bottom, min(new_y, obstacle.top))
-            if get_distance(new_x, new_y, closest_x, closest_y) < self.radius:
-                return False  # collision
+        segments = max(1, int(math.ceil(step_scale)))
+        segment_distance = total_distance / segments
 
-        # Vérifie bords écran
-        new_x = max(self.radius, min(screen_width - self.radius, new_x))
-        new_y = max(self.radius, min(screen_height - self.radius, new_y))
+        moved = False
+        for _ in range(segments):
+            target_x = self.center_x + dx * segment_distance
+            target_y = self.center_y + dy * segment_distance
 
-        # Applique mouvement
-        self.center_x = new_x
-        self.center_y = new_y
-        self.animated_sprite.center_x = new_x
-        self.animated_sprite.center_y = new_y
-        self.animated_sprite.update_animation(dx, dy)
-        return True
+            # Clamp to screen bounds
+            target_x = max(self.radius, min(screen_width - self.radius, target_x))
+            target_y = max(self.radius, min(screen_height - self.radius, target_y))
+
+            # Collision check per segment
+            blocked = False
+            for obstacle in obstacles:
+                closest_x = max(obstacle.left, min(target_x, obstacle.right))
+                closest_y = max(obstacle.bottom, min(target_y, obstacle.top))
+                if get_distance(target_x, target_y, closest_x, closest_y) < self.radius:
+                    blocked = True
+                    break
+
+            if blocked:
+                break
+
+            self.center_x = target_x
+            self.center_y = target_y
+            moved = True
+
+        if moved:
+            self.animated_sprite.center_x = self.center_x
+            self.animated_sprite.center_y = self.center_y
+            self.animated_sprite.update_animation(dx, dy)
+
+        return moved
 
     def can_attack(self, enemy: 'Enemy') -> bool:
         """Check if player is close enough to attack enemy."""
@@ -479,7 +510,7 @@ class Enemy(arcade.SpriteSolidColor):
         
         # Update cooldowns
         if self.shoot_cooldown > 0:
-            self.shoot_cooldown -= 1
+            self.shoot_cooldown = max(0.0, self.shoot_cooldown - delta_time)
         
         # Check if can see player
         self.can_see_player = self._check_player_vision(player, obstacles)
@@ -492,23 +523,23 @@ class Enemy(arcade.SpriteSolidColor):
             self.color = getattr(config, 'GUARD_ALERT_COLOR', getattr(config, 'ENEMY_ALERT_COLOR', (255, 150, 0)))
             
             # Handle shooting
-            delay = getattr(config, 'ENEMY_SHOOT_DELAY', 30)
+            delay = float(getattr(config, 'ENEMY_SHOOT_DELAY', 30))
             if self.shoot_delay_timer < delay:
-                self.shoot_delay_timer += 1
-            elif self.shoot_cooldown == 0:
+                self.shoot_delay_timer = min(delay, self.shoot_delay_timer + delta_time)
+            elif self.shoot_cooldown <= 0:
                 # Shoot at player
                 bullet = self._shoot_at_player(player)
-                cooldown = getattr(config, 'ENEMY_SHOOT_COOLDOWN', 60)
+                cooldown = float(getattr(config, 'ENEMY_SHOOT_COOLDOWN', 60))
                 self.shoot_cooldown = cooldown
                 self.is_shooting = True
         else:
             # Reset shoot delay when losing sight of player
-            self.shoot_delay_timer = 0
+            self.shoot_delay_timer = 0.0
             self.is_shooting = False
             
             if self.alert_timer > 0:
                 self.state = "alert"
-                self.alert_timer -= 1
+                self.alert_timer = max(0.0, self.alert_timer - delta_time)
                 self.color = getattr(config, 'GUARD_ALERT_COLOR', getattr(config, 'ENEMY_ALERT_COLOR', (255, 150, 0)))
             else:
                 self.state = "patrol"
@@ -517,7 +548,7 @@ class Enemy(arcade.SpriteSolidColor):
         
         # Update path recalc timer
         if self.path_recalc_timer > 0:
-            self.path_recalc_timer -= 1
+            self.path_recalc_timer = max(0.0, self.path_recalc_timer - delta_time)
         
         # Execute behavior based on state
         if self.state == "chase":
@@ -654,9 +685,9 @@ class Enemy(arcade.SpriteSolidColor):
         """Chase the player using pathfinding."""
         # Recalculate path periodically or when target changed significantly
         should_recalc = False
-        if self.path_recalc_timer == 0:
+        if self.path_recalc_timer <= 0:
             should_recalc = True
-            self.path_recalc_timer = 30  # Recalculate every 30 frames (about 0.5 seconds)
+            self.path_recalc_timer = 30.0  # Recalculate roughly every 0.5 seconds
         
         # Also recalculate if target moved significantly
         if self.target_position:
@@ -705,15 +736,16 @@ class Enemy(arcade.SpriteSolidColor):
 
         # Handle pause state
         if self.patrol_pause_counter > 0:
-            self.patrol_pause_counter -= 1
-            return
+            self.patrol_pause_counter = max(0.0, self.patrol_pause_counter - delta_time)
+            if self.patrol_pause_counter > 0:
+                return
 
         # If we're currently moving to a tile, continue moving
         if self.target_position:
             reached = self._follow_path(self.speed * delta_time)
             if reached:
                 # Reached the tile, pause before choosing next move
-                self.patrol_pause_counter = random.randint(5, config.GUARD_PATROL_PAUSE_TIME)  # Pause 0.33-1 second
+                self.patrol_pause_counter = float(random.randint(5, config.GUARD_PATROL_PAUSE_TIME))  # Pause 0.33-1 second
                 self._clear_path()
             return
 
@@ -767,7 +799,7 @@ class Enemy(arcade.SpriteSolidColor):
 
         # If no valid moves found (stuck), just pause
         if not self.target_position:
-            self.patrol_pause_counter = random.randint(30, 60)
+            self.patrol_pause_counter = float(random.randint(30, 60))
 
     def _move_with_collision(self, dx: float, dy: float, obstacles: List[Obstacle]) -> bool:
         """Move with obstacle collision detection."""

@@ -86,8 +86,20 @@ python main.py --mode play --no-render
 ### Training RL Mode
 Run with rendering :
 ```bash
-python agent.py train 100 
+python3 agent.py train 100
 ```
+
+Run without rendering :
+```bash
+ python3 main.py test 10
+```
+
+Run with rendering :
+
+```bash
+ python3 main.py test 10 --render
+```
+
 
 ## Reinforcement Learning Integration
 
