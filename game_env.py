@@ -44,9 +44,26 @@ class HunterAssassinEnv(arcade.Window):
             render_mode: If True, render the game. If False, run headless for training.
             speed_multiplier: Global speed multiplier (ignored when render_mode is True)
         """
-        super().__init__(config.SCREEN_WIDTH, config.SCREEN_HEIGHT, 
+        # Determine window size based on map if using JSON map
+        screen_width = config.SCREEN_WIDTH
+        screen_height = config.SCREEN_HEIGHT
+        self._cached_map_data = None  # Store map data to avoid reloading
+        
+        if config.USE_JSON_MAP:
+            from map_loader import load_map
+            map_path = config.JSON_MAP_PATH
+            if os.path.exists(map_path):
+                self._cached_map_data = load_map(map_path)
+                screen_width = self._cached_map_data.size[0] * config.TILE_SIZE
+                screen_height = self._cached_map_data.size[1] * config.TILE_SIZE
+        
+        super().__init__(screen_width, screen_height, 
                         config.SCREEN_TITLE, visible=render_mode)
         self.render_mode = render_mode
+        
+        # Store actual screen dimensions
+        self.screen_width = screen_width
+        self.screen_height = screen_height
         
         configured_speed = speed_multiplier if speed_multiplier is not None else getattr(config, "GAME_SPEED", 1.0)
         try:
@@ -93,42 +110,42 @@ class HunterAssassinEnv(arcade.Window):
         # Visual settings
         self.show_enemy_vision = True
         
-        # UI Text objects (for performance)
+        # UI Text objects (for performance) - use dynamic screen size
         self.text_start = arcade.Text(
             "MOVE TO START",
-            config.SCREEN_WIDTH / 2, config.SCREEN_HEIGHT / 2 + 50,
+            self.screen_width / 2, self.screen_height / 2 + 50,
             arcade.color.YELLOW, 36, font_name="Arial",
             anchor_x="center", anchor_y="center", bold=True
         )
         self.text_start_hint = arcade.Text(
             "(Press WASD or Arrow Keys)",
-            config.SCREEN_WIDTH / 2, config.SCREEN_HEIGHT / 2 + 10,
+            self.screen_width / 2, self.screen_height / 2 + 10,
             arcade.color.WHITE, 18, font_name="Arial",
             anchor_x="center", anchor_y="center"
         )
         self.text_kills = arcade.Text(
             f"Kills: 0",
-            10, config.SCREEN_HEIGHT - 30,
+            10, self.screen_height - 30,
             arcade.color.WHITE, 16, font_name="Arial"
         )
         self.text_guards = arcade.Text(
             f"Guards: 0/0",
-            10, config.SCREEN_HEIGHT - 55,
+            10, self.screen_height - 55,
             arcade.color.WHITE, 16, font_name="Arial"
         )
         self.text_step = arcade.Text(
             f"Step: 0/{config.MAX_STEPS_PER_EPISODE}",
-            10, config.SCREEN_HEIGHT - 80,
+            10, self.screen_height - 80,
             arcade.color.WHITE, 16, font_name="Arial"
         )
         self.text_reward = arcade.Text(
             f"Reward: 0.0",
-            10, config.SCREEN_HEIGHT - 105,
+            10, self.screen_height - 105,
             arcade.color.WHITE, 16, font_name="Arial"
         )
         self.text_bullets = arcade.Text(
             f"Bullets: 0",
-            10, config.SCREEN_HEIGHT - 130,
+            10, self.screen_height - 130,
             arcade.color.YELLOW, 12, font_name="Arial"
         )
         self.text_controls = arcade.Text(
@@ -205,8 +222,8 @@ class HunterAssassinEnv(arcade.Window):
                     dx,
                     dy,
                     list(self.obstacles),
-                    config.SCREEN_WIDTH,
-                    config.SCREEN_HEIGHT,
+                    self.screen_width,
+                    self.screen_height,
                     step_scale=speed_scale,
                 )
         
@@ -327,8 +344,8 @@ class HunterAssassinEnv(arcade.Window):
                 obs.append(distance / config.RAY_MAX_DISTANCE)
             
             # Player position (normalized)
-            obs.append(self.player.center_x / config.SCREEN_WIDTH)
-            obs.append(self.player.center_y / config.SCREEN_HEIGHT)
+            obs.append(self.player.center_x / self.screen_width)
+            obs.append(self.player.center_y / self.screen_height)
             obs.append(1.0 if self.player.alive else 0.0)
         else:
             # Dead player
@@ -347,11 +364,11 @@ class HunterAssassinEnv(arcade.Window):
                 enemy = enemy_list[i]
                 if self.player:
                     # Relative position
-                    rel_x = (enemy.center_x - self.player.center_x) / config.SCREEN_WIDTH
-                    rel_y = (enemy.center_y - self.player.center_y) / config.SCREEN_HEIGHT
+                    rel_x = (enemy.center_x - self.player.center_x) / self.screen_width
+                    rel_y = (enemy.center_y - self.player.center_y) / self.screen_height
                     distance = get_distance(self.player.center_x, self.player.center_y,
                                           enemy.center_x, enemy.center_y)
-                    norm_distance = min(distance / config.SCREEN_WIDTH, 1.0)
+                    norm_distance = min(distance / self.screen_width, 1.0)
                     
                     # HIGH PRIORITY: Enemy vision cone awareness
                     facing_x = math.cos(math.radians(enemy.vision_angle))
@@ -408,10 +425,10 @@ class HunterAssassinEnv(arcade.Window):
             if i < len(bullet_data):
                 dist, bullet = bullet_data[i]
                 # Relative position (normalized)
-                rel_x = (bullet.center_x - self.player.center_x) / config.SCREEN_WIDTH
-                rel_y = (bullet.center_y - self.player.center_y) / config.SCREEN_HEIGHT
+                rel_x = (bullet.center_x - self.player.center_x) / self.screen_width
+                rel_y = (bullet.center_y - self.player.center_y) / self.screen_height
                 # Normalized distance
-                norm_dist = min(dist / config.SCREEN_WIDTH, 1.0)
+                norm_dist = min(dist / self.screen_width, 1.0)
                 obs.extend([rel_x, rel_y, norm_dist])
             else:
                 # No bullet in this slot
@@ -434,17 +451,12 @@ class HunterAssassinEnv(arcade.Window):
     
     def _generate_json_map(self):
         """Generate map from JSON file."""
-        from map_loader import load_map
-
-        map_path = config.JSON_MAP_PATH
-        abs_path = os.path.abspath(map_path)
-        print(f"[DEBUG] Loading map from: {map_path}")
-        print(f"[DEBUG] Absolute path: {abs_path}")
-        print(f"[DEBUG] File exists: {os.path.exists(abs_path)}")
-
-        map_data = load_map(map_path)
-
-        print(f"[DEBUG] Map loaded - Size: {map_data.size}, Guards: {len(map_data.guards)}")
+        # Use cached map data if available (loaded in __init__), otherwise load it
+        if self._cached_map_data is not None:
+            map_data = self._cached_map_data
+        else:
+            from map_loader import load_map
+            map_data = load_map(config.JSON_MAP_PATH)
         
         # Update grid dimensions from map
         self.grid_width = map_data.size[0]
@@ -527,8 +539,8 @@ class HunterAssassinEnv(arcade.Window):
             height = random.randint(config.OBSTACLE_MIN_SIZE, config.OBSTACLE_MAX_SIZE)
             
             # Random position with boundaries
-            x = random.randint(width // 2 + 20, config.SCREEN_WIDTH - width // 2 - 20)
-            y = random.randint(height // 2 + 20, config.SCREEN_HEIGHT - height // 2 - 20)
+            x = random.randint(width // 2 + 20, self.screen_width - width // 2 - 20)
+            y = random.randint(height // 2 + 20, self.screen_height - height // 2 - 20)
             
             obstacle = Obstacle(x, y, width, height)
             self.obstacles.append(obstacle)
@@ -537,8 +549,8 @@ class HunterAssassinEnv(arcade.Window):
         """Find a valid spawn position that doesn't overlap with obstacles."""
         max_attempts = 100
         for _ in range(max_attempts):
-            x = random.randint(50, config.SCREEN_WIDTH - 50)
-            y = random.randint(50, config.SCREEN_HEIGHT - 50)
+            x = random.randint(50, self.screen_width - 50)
+            y = random.randint(50, self.screen_height - 50)
             
             # Check obstacle collision
             valid = True
@@ -558,7 +570,7 @@ class HunterAssassinEnv(arcade.Window):
                 return x, y
         
         # Fallback to center if no valid position found
-        return config.SCREEN_WIDTH / 2, config.SCREEN_HEIGHT / 2
+        return self.screen_width / 2, self.screen_height / 2
     
     def _generate_patrol_points(self, start_x: float, start_y: float, 
                                num_points: int = 4) -> List[Tuple[float, float]]:
@@ -582,8 +594,8 @@ class HunterAssassinEnv(arcade.Window):
         if config.USE_JSON_MAP or (hasattr(config, 'USE_APARTMENT_LAYOUT') and config.USE_APARTMENT_LAYOUT):
             # Draw floor with subtle grid pattern
             arcade.draw_lrbt_rectangle_filled(
-                0, config.SCREEN_WIDTH,
-                0, config.SCREEN_HEIGHT,
+                0, self.screen_width,
+                0, self.screen_height,
                 config.FLOOR_COLOR
             )
             
@@ -592,12 +604,12 @@ class HunterAssassinEnv(arcade.Window):
             grid_color = tuple(min(255, c + 5) for c in config.FLOOR_COLOR)
             
             # Vertical lines
-            for x in range(0, config.SCREEN_WIDTH, grid_size):
-                arcade.draw_line(x, 0, x, config.SCREEN_HEIGHT, grid_color, 1)
+            for x in range(0, self.screen_width, grid_size):
+                arcade.draw_line(x, 0, x, self.screen_height, grid_color, 1)
             
             # Horizontal lines
-            for y in range(0, config.SCREEN_HEIGHT, grid_size):
-                arcade.draw_line(0, y, config.SCREEN_WIDTH, y, grid_color, 1)
+            for y in range(0, self.screen_height, grid_size):
+                arcade.draw_line(0, y, self.screen_width, y, grid_color, 1)
         
         # Draw obstacles
         for obstacle in self.obstacles:
@@ -764,7 +776,7 @@ class HunterAssassinEnv(arcade.Window):
         # Update point-and-click movement first
         if self.player.target_position and not self.player.is_attacking:
             self.player.update_movement(list(self.obstacles), 
-                                       config.SCREEN_WIDTH, config.SCREEN_HEIGHT,
+                                       self.screen_width, self.screen_height,
                                        speed_multiplier=self.speed_multiplier)
         
         # Update idle animation if not moving and not attacking
