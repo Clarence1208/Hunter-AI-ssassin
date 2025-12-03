@@ -29,12 +29,14 @@ PLAYER_MELEE_ANGLE = 120  # Degrees - attack from behind/side
 PLAYER_KILL_REWARD = 100.0
 
 # Guard settings (renamed from Enemy)
-GUARD_MOVEMENT_SPEED = 1.0
+# Note: Player moves 56 pixels per step (TILE_SIZE), enemies move continuously
+# To balance: at 60fps, player ~10 steps/sec = 560 px/sec, so enemy should be ~2-3 px/frame
+GUARD_MOVEMENT_SPEED = 2.0  # Increased from 1.0 for better balance
 GUARD_SIZE = 20
 GUARD_COLOR = (255, 50, 50)  # Red
 GUARD_VISION_RANGE = TILE_SIZE * 5
 GUARD_VISION_ANGLE = 45  # Degrees (cone of vision)
-GUARD_CHASE_SPEED = 1.5
+GUARD_CHASE_SPEED = 2.5  # Increased from 1.5 for better balance
 GUARD_PATROL_PAUSE_TIME = 90  # Frames
 GUARD_ALERT_COLOR = (255, 150, 0)  # Orange when alerted
 GUARD_DETECTION_TIME = 0.3  # Seconds to full detection
@@ -57,7 +59,7 @@ OBSTACLE_MAX_SIZE = 120
 
 # Map layout settings
 USE_JSON_MAP = True  # Use JSON map loader
-JSON_MAP_PATH = "data/level1.json"
+JSON_MAP_PATH = "data/level_easy.json"
 WALL_COLOR = (60, 60, 70)  # Dark blue-gray for walls
 FLOOR_COLOR = (40, 40, 45)  # Very dark gray for floor
 OBJECTIVE_COLOR = (255, 215, 0)  # Gold for objectives

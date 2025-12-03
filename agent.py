@@ -38,7 +38,8 @@ class SimpleAgent:
             auto_save: Automatically persist the model after each episode
         """
         # Q-table: stores Q-values for each (state, action) pair
-        self.q_table: Dict[Tuple[int, int], list] = {}
+        # State: (grid_x, grid_y, enemy_quadrant)
+        self.q_table: Dict[Tuple[int, int, int], list] = {}
         self.grid_size = grid_size
         self.model_path = Path(model_path).expanduser() if model_path else None
         self.auto_save = auto_save
@@ -96,7 +97,43 @@ class SimpleAgent:
         grid_x = max(0, min(self.grid_size - 1, grid_x))
         grid_y = max(0, min(self.grid_size - 1, grid_y))
         
-        return (grid_x, grid_y)
+        # Parse enemy information to find nearest enemy direction
+        # Enemy info starts at index 28 (16 rays + 3 player + 9 bullet)
+        # Each enemy has 8 values
+        enemy_start_idx = 28
+        enemy_data_size = 8
+        num_enemies = (len(observation) - enemy_start_idx) // enemy_data_size
+        
+        nearest_enemy_quadrant = 0 # 0 = No enemy
+        min_dist = float('inf')
+        
+        for i in range(num_enemies):
+            base_idx = enemy_start_idx + (i * enemy_data_size)
+            # Check if enemy is alive (index 3 in enemy block)
+            is_alive = observation[base_idx + 3] > 0.5
+            
+            if is_alive:
+                rel_x = observation[base_idx]     # Relative X
+                rel_y = observation[base_idx + 1] # Relative Y
+                dist = observation[base_idx + 2]  # Normalized distance
+                
+                if dist < min_dist:
+                    min_dist = dist
+                    # Determine quadrant
+                    # 1: Top-Right (+, +)
+                    # 2: Top-Left (-, +)
+                    # 3: Bottom-Left (-, -)
+                    # 4: Bottom-Right (+, -)
+                    if rel_x >= 0 and rel_y >= 0:
+                        nearest_enemy_quadrant = 1
+                    elif rel_x < 0 and rel_y >= 0:
+                        nearest_enemy_quadrant = 2
+                    elif rel_x < 0 and rel_y < 0:
+                        nearest_enemy_quadrant = 3
+                    else: # rel_x >= 0 and rel_y < 0
+                        nearest_enemy_quadrant = 4
+        
+        return (grid_x, grid_y, nearest_enemy_quadrant)
     
     def choose_action(self, observation: np.ndarray) -> int:
         """
@@ -263,6 +300,7 @@ def train_agent(
     model_path: Optional[Union[str, Path]] = "trained_agent.pkl",
     auto_save: bool = False,
     speed_multiplier: Optional[float] = None,
+    random_enemy_spawn: bool = False,
 ):
     """
     Train the agent in the game environment.
@@ -288,7 +326,7 @@ def train_agent(
     print("=" * 60 + "\n")
     
     # Create environment and agent
-    env = HunterAssassinEnv(render_mode=render, speed_multiplier=effective_speed)
+    env = HunterAssassinEnv(render_mode=render, speed_multiplier=effective_speed, random_enemy_spawn=random_enemy_spawn)
     if render:
         env.dispatch_events()
         env.on_draw()
@@ -302,6 +340,11 @@ def train_agent(
     episode_kills = []
     wins = 0
     
+    # Frame rate limiting for rendering (60fps = 1/60 seconds per frame)
+    target_fps = 60.0
+    frame_time = 1.0 / target_fps
+    last_frame_time = time.time() if render else None
+    
     try:
         for episode in range(num_episodes):
             # Reset environment
@@ -311,6 +354,16 @@ def train_agent(
             steps = 0
             
             while not done:
+                # Frame rate limiting when rendering
+                if render and last_frame_time is not None:
+                    current_time = time.time()
+                    elapsed = current_time - last_frame_time
+                    if elapsed < frame_time:
+                        time.sleep(frame_time - elapsed)
+                    last_frame_time = time.time()
+                elif render:
+                    last_frame_time = time.time()
+                
                 # Agent chooses action
                 action = agent.choose_action(observation)
                 
@@ -327,14 +380,15 @@ def train_agent(
                 
                 # Render if enabled
                 if render:
+                    env.dispatch_events()  # Process window events
                     env.on_draw()
                     env.flip()
-                    time.sleep(1.0 / 60.0)
             
             # Episode finished
             agent.end_episode()
             episode_rewards.append(episode_reward)
-            episode_kills.append(info.get('kills', 0))
+            # Use actual player kills from environment to avoid lag in info dict
+            episode_kills.append(env.player.kills if env.player else 0)
             if info.get('win', False):
                 wins += 1
             
@@ -376,6 +430,7 @@ def test_agent(
     model_path: Optional[Union[str, Path]] = "trained_agent.pkl",
     render: bool = True,
     speed_multiplier: Optional[float] = None,
+    random_enemy_spawn: bool = False,
 ):
     """
     Test the agent (with rendering).
@@ -411,7 +466,7 @@ def test_agent(
     original_epsilon = agent.epsilon
     agent.epsilon = 0.0
     
-    env = HunterAssassinEnv(render_mode=render, speed_multiplier=effective_speed)
+    env = HunterAssassinEnv(render_mode=render, speed_multiplier=effective_speed, random_enemy_spawn=random_enemy_spawn)
     if render:
         env.dispatch_events()
         env.on_draw()
@@ -419,6 +474,11 @@ def test_agent(
     
     wins = 0
     total_reward = 0
+    
+    # Frame rate limiting for rendering (60fps = 1/60 seconds per frame)
+    target_fps = 60.0
+    frame_time = 1.0 / target_fps
+    last_frame_time = time.time() if render else None
     
     try:
         for episode in range(num_episodes):
@@ -430,9 +490,19 @@ def test_agent(
             print(f"\nEpisode {episode + 1}/{num_episodes}")
             
             while not done:
+                # Frame rate limiting when rendering
+                if render and last_frame_time is not None:
+                    current_time = time.time()
+                    elapsed = current_time - last_frame_time
+                    if elapsed < frame_time:
+                        time.sleep(frame_time - elapsed)
+                    last_frame_time = time.time()
+                elif render:
+                    last_frame_time = time.time()
+                
                 action = agent.choose_action(observation)
                 if render:
-                    env.dispatch_events()
+                    env.dispatch_events()  # Process window events
                 observation, reward, done, info = env.step(action)
                 episode_reward += reward
                 steps += 1
@@ -440,7 +510,6 @@ def test_agent(
                 if render:
                     env.on_draw()
                     env.flip()
-                    time.sleep(1.0 / 60.0)
             
             total_reward += episode_reward
             if info.get('win', False):

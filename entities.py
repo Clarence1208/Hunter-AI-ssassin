@@ -52,14 +52,16 @@ class Bullet:
     Bullet/projectile fired by enemies.
     """
     
-    def __init__(self, x: float, y: float, angle: float, shooter_id: int):
+    def __init__(self, x: float, y: float, angle: float, shooter_id: int, speed_multiplier: float = 1.0):
         self.center_x = x
         self.center_y = y
         self.angle = angle  # Direction in degrees
         self.speed = config.BULLET_SPEED
         self.radius = config.BULLET_SIZE
         self.color = config.BULLET_COLOR
-        self.lifetime = config.BULLET_LIFETIME
+        # Scale lifetime inversely with speed_multiplier to maintain same real-time duration
+        base_lifetime = config.BULLET_LIFETIME
+        self.lifetime = base_lifetime / max(0.1, speed_multiplier)
         self.age = 0
         self.active = True
         self.shooter_id = shooter_id  # ID of enemy that shot this
@@ -69,45 +71,69 @@ class Bullet:
         self.velocity_x = math.cos(angle_rad) * self.speed
         self.velocity_y = math.sin(angle_rad) * self.speed
     
-    def update(self, obstacles: List['Obstacle'], speed_multiplier: float = 1.0) -> bool:
+    def update(self, obstacles: List['Obstacle'], speed_multiplier: float = 1.0, player: Optional['Player'] = None) -> Tuple[bool, bool]:
         """
         Update bullet position and check for collisions.
         
         Returns:
-            True if bullet should be removed
+            Tuple (should_remove, hit_player)
         """
         if not self.active:
-            return True
+            return True, False
         
         speed_multiplier = max(0.0, speed_multiplier)
         self.age += speed_multiplier
         if self.age >= self.lifetime:
             self.active = False
-            return True
+            return True, False
         
-        # Move bullet
-        new_x = self.center_x + self.velocity_x * speed_multiplier
-        new_y = self.center_y + self.velocity_y * speed_multiplier
+        # Move bullet with segmentation to prevent tunneling
+        total_distance = self.speed * speed_multiplier
         
-        # Check screen boundaries
-        if (new_x < 0 or new_x > config.SCREEN_WIDTH or 
-            new_y < 0 or new_y > config.SCREEN_HEIGHT):
-            self.active = False
-            return True
-        
-        # Check obstacle collisions
-        for obstacle in obstacles:
-            closest_x = max(obstacle.left, min(new_x, obstacle.right))
-            closest_y = max(obstacle.bottom, min(new_y, obstacle.top))
+        # Determine number of segments based on bullet size/speed
+        # We want to check at least every radius to ensure we don't skip over obstacles
+        # But for performance, we can be a bit looser, say every 2*radius or fixed step
+        step_size = self.radius * 2
+        if total_distance <= step_size:
+            segments = 1
+            segment_distance = total_distance
+        else:
+            segments = int(math.ceil(total_distance / step_size))
+            segment_distance = total_distance / segments
             
-            dist = get_distance(new_x, new_y, closest_x, closest_y)
-            if dist < self.radius:
+        for _ in range(segments):
+            # Calculate next position
+            new_x = self.center_x + self.velocity_x * (segment_distance / self.speed)
+            new_y = self.center_y + self.velocity_y * (segment_distance / self.speed)
+            
+            # Check screen boundaries
+            if (new_x < 0 or new_x > config.SCREEN_WIDTH or 
+                new_y < 0 or new_y > config.SCREEN_HEIGHT):
                 self.active = False
-                return True
-        
-        self.center_x = new_x
-        self.center_y = new_y
-        return False
+                return True, False
+            
+            # Check obstacle collisions
+            for obstacle in obstacles:
+                closest_x = max(obstacle.left, min(new_x, obstacle.right))
+                closest_y = max(obstacle.bottom, min(new_y, obstacle.top))
+                
+                dist = get_distance(new_x, new_y, closest_x, closest_y)
+                if dist < self.radius:
+                    self.active = False
+                    return True, False
+            
+            # Check player collision (if player provided)
+            if player and player.alive:
+                dist_player = get_distance(new_x, new_y, player.center_x, player.center_y)
+                if dist_player < (self.radius + player.radius):
+                    self.active = False
+                    return True, True
+            
+            # Update position for next segment
+            self.center_x = new_x
+            self.center_y = new_y
+            
+        return False, False
     
     def check_hit_player(self, player: 'Player') -> bool:
         """Check if bullet hit the player."""
@@ -314,11 +340,19 @@ class Player(arcade.SpriteSolidColor):
             return False
 
         step_scale = max(0.0, step_scale)
-        total_distance = config.TILE_SIZE * step_scale
+        # FIX: Use player speed instead of TILE_SIZE for movement distance
+        # This ensures player moves at the same speed as enemies (approx 2.5 px/frame)
+        # instead of jumping one whole tile (56 px) per step
+        total_distance = self.speed * step_scale
         if total_distance <= 0:
             return False
 
-        segments = max(1, int(math.ceil(step_scale)))
+        # For small movements, we might not need multiple segments
+        # But for safety with collision, we ensure at least one check per tile size roughly
+        # FIX: Use smaller step size (e.g. 4px) to allow partial movement near walls
+        # This prevents the agent from getting stuck if a 25px move is blocked by a wall 20px away
+        step_size = 4.0
+        segments = max(1, int(math.ceil(total_distance / step_size)))
         segment_distance = total_distance / segments
 
         moved = False
@@ -476,7 +510,7 @@ class Enemy(arcade.SpriteSolidColor):
         
         # Alert state
         self.alert_timer = 0
-        self.alert_duration = 180  # Frames to stay alert
+        self.alert_duration = 180  # Base frames to stay alert (will be scaled by speed_multiplier)
         
         # Shooting
         self.shoot_cooldown = 0
@@ -519,17 +553,21 @@ class Enemy(arcade.SpriteSolidColor):
         if self.can_see_player:
             self.state = "chase"
             self.last_known_player_pos = (player.center_x, player.center_y)
-            self.alert_timer = self.alert_duration
+            # Scale alert duration inversely with speed_multiplier to maintain same real-time duration
+            self.alert_timer = self.alert_duration / max(0.1, delta_time)
             self.color = getattr(config, 'GUARD_ALERT_COLOR', getattr(config, 'ENEMY_ALERT_COLOR', (255, 150, 0)))
             
             # Handle shooting
-            delay = float(getattr(config, 'ENEMY_SHOOT_DELAY', 30))
+            # Scale delay and cooldown inversely with speed_multiplier to maintain same real-time duration
+            base_delay = float(getattr(config, 'ENEMY_SHOOT_DELAY', 30))
+            delay = base_delay / max(0.1, delta_time)  # At 2x speed, 30 frames becomes 15 frames (same real time)
             if self.shoot_delay_timer < delay:
                 self.shoot_delay_timer = min(delay, self.shoot_delay_timer + delta_time)
             elif self.shoot_cooldown <= 0:
                 # Shoot at player
-                bullet = self._shoot_at_player(player)
-                cooldown = float(getattr(config, 'ENEMY_SHOOT_COOLDOWN', 60))
+                bullet = self._shoot_at_player(player, delta_time)
+                base_cooldown = float(getattr(config, 'ENEMY_SHOOT_COOLDOWN', 60))
+                cooldown = base_cooldown / max(0.1, delta_time)  # At 2x speed, 60 frames becomes 30 frames (same real time)
                 self.shoot_cooldown = cooldown
                 self.is_shooting = True
         else:
@@ -581,9 +619,13 @@ class Enemy(arcade.SpriteSolidColor):
                                 player.center_x, player.center_y,
                                 obstacles)
     
-    def _shoot_at_player(self, player: Player) -> Bullet:
+    def _shoot_at_player(self, player: Player, speed_multiplier: float = 1.0) -> Bullet:
         """
         Create a bullet aimed at the player.
+        
+        Args:
+            player: Target player
+            speed_multiplier: Current speed multiplier for scaling bullet lifetime
         
         Returns:
             Bullet object
@@ -592,8 +634,8 @@ class Enemy(arcade.SpriteSolidColor):
         angle = get_angle_to_point(self.center_x, self.center_y,
                                    player.center_x, player.center_y)
         
-        # Create bullet at enemy position
-        bullet = Bullet(self.center_x, self.center_y, angle, id(self))
+        # Create bullet at enemy position with speed_multiplier for lifetime scaling
+        bullet = Bullet(self.center_x, self.center_y, angle, id(self), speed_multiplier)
         return bullet
     
     def _set_pathfinding_target(self, target_x: float, target_y: float, obstacles: List[Obstacle],
@@ -671,12 +713,35 @@ class Enemy(arcade.SpriteSolidColor):
         # Move toward waypoint
         angle_rad = math.radians(angle)
         move_speed = self.speed * speed_multiplier
-        dx = math.cos(angle_rad) * move_speed
-        dy = math.sin(angle_rad) * move_speed
         
-        # Direct movement (pathfinding already avoids obstacles)
-        self.center_x += dx
-        self.center_y += dy
+        # Check if we would overshoot the waypoint
+        if move_speed >= distance:
+            # We reached the waypoint and have extra movement
+            self.center_x = waypoint_x
+            self.center_y = waypoint_y
+            
+            remaining_movement = move_speed - distance
+            self.current_waypoint_idx += 1
+            
+            # If there are more waypoints, use remaining movement
+            if self.current_waypoint_idx < len(self.path_waypoints):
+                # Recursive call with remaining movement converted to multiplier
+                # remaining_movement = speed * remaining_multiplier
+                # remaining_multiplier = remaining_movement / speed
+                if self.speed > 0:
+                    remaining_multiplier = remaining_movement / self.speed
+                    return self._follow_path(remaining_multiplier)
+            else:
+                self._clear_path()
+                return True
+        else:
+            # Normal movement
+            dx = math.cos(angle_rad) * move_speed
+            dy = math.sin(angle_rad) * move_speed
+            
+            # Direct movement (pathfinding already avoids obstacles)
+            self.center_x += dx
+            self.center_y += dy
         
         return False
     
@@ -687,7 +752,10 @@ class Enemy(arcade.SpriteSolidColor):
         should_recalc = False
         if self.path_recalc_timer <= 0:
             should_recalc = True
-            self.path_recalc_timer = 30.0  # Recalculate roughly every 0.5 seconds
+            # Scale recalc timer by speed - at 1x speed, recalc every 30 frames (0.5s at 60fps)
+            # At 2x speed, we want same real-time interval, so use 30/delta_time
+            base_recalc_interval = 30.0
+            self.path_recalc_timer = base_recalc_interval / max(0.1, delta_time)
         
         # Also recalculate if target moved significantly
         if self.target_position:
@@ -703,7 +771,15 @@ class Enemy(arcade.SpriteSolidColor):
                                         grid_width, grid_height, tile_size)
         
         # Follow the path
-        self._follow_path(self.chase_speed * delta_time)
+        # FIX: Calculate multiplier relative to base speed
+        # chase_speed is absolute speed (e.g. 2.5), speed is base speed (e.g. 2.0)
+        # We want final speed to be chase_speed
+        if self.speed > 0:
+            chase_multiplier = self.chase_speed / self.speed
+        else:
+            chase_multiplier = 1.0
+            
+        self._follow_path(chase_multiplier * delta_time)
     
     def _investigate_position(self, position: Tuple[float, float], 
                             obstacles: List[Obstacle], delta_time: float,
@@ -745,7 +821,9 @@ class Enemy(arcade.SpriteSolidColor):
             reached = self._follow_path(self.speed * delta_time)
             if reached:
                 # Reached the tile, pause before choosing next move
-                self.patrol_pause_counter = float(random.randint(5, config.GUARD_PATROL_PAUSE_TIME))  # Pause 0.33-1 second
+                # Scale pause inversely with speed_multiplier to maintain same real-time duration
+                base_pause = float(random.randint(5, config.GUARD_PATROL_PAUSE_TIME))
+                self.patrol_pause_counter = base_pause / max(0.1, delta_time)
                 self._clear_path()
             return
 
@@ -799,7 +877,9 @@ class Enemy(arcade.SpriteSolidColor):
 
         # If no valid moves found (stuck), just pause
         if not self.target_position:
-            self.patrol_pause_counter = float(random.randint(30, 60))
+            # Scale pause inversely with speed_multiplier to maintain same real-time duration
+            base_pause = float(random.randint(30, 60))
+            self.patrol_pause_counter = base_pause / max(0.1, delta_time)
 
     def _move_with_collision(self, dx: float, dy: float, obstacles: List[Obstacle]) -> bool:
         """Move with obstacle collision detection."""

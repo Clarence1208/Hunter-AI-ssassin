@@ -20,14 +20,15 @@ import config
 from agent import train_agent, test_agent
 
 
-def play_game(render: bool = True):
+def play_game(render: bool = True, random_enemy_spawn: bool = False):
     """
     Run the game in manual play mode.
     
     Args:
         render: If True, render the game window
+        random_enemy_spawn: If True, spawn enemies at random positions
     """
-    game = HunterAssassinEnv(render_mode=render)
+    game = HunterAssassinEnv(render_mode=render, random_enemy_spawn=random_enemy_spawn)
     
     if render:
         print("\n" + "="*60)
@@ -52,13 +53,14 @@ def play_game(render: bool = True):
         # This is useful for RL training loops
 
 
-def run_demo(num_episodes: int = 3, render: bool = True):
+def run_demo(num_episodes: int = 3, render: bool = True, random_enemy_spawn: bool = False):
     """
     Run a demo with random actions to showcase the game.
 
     Args:
         num_episodes: Number of episodes to run
         render: If True, render the game
+        random_enemy_spawn: If True, spawn enemies at random positions
     """
     print("\n" + "="*60)
     print("Hunter Assassin - Random Action Demo")
@@ -66,7 +68,7 @@ def run_demo(num_episodes: int = 3, render: bool = True):
     print(f"\nRunning {num_episodes} episodes with random actions...")
     print("This demonstrates the RL interface.\n")
 
-    game = HunterAssassinEnv(render_mode=render)
+    game = HunterAssassinEnv(render_mode=render, random_enemy_spawn=random_enemy_spawn)
 
     for episode in range(num_episodes):
         print(f"\n--- Episode {episode + 1}/{num_episodes} ---")
@@ -189,6 +191,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=3,
         help="Number of episodes for demo mode",
     )
+    parser.add_argument(
+        "--random-enemy-spawn",
+        action="store_true",
+        help="Spawn enemies at random positions instead of fixed positions",
+    )
 
     subparsers = parser.add_subparsers(dest="command", help="Additional commands")
 
@@ -238,6 +245,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="do not prompt to test the agent after training",
     )
+    train_parser.add_argument(
+        "--random-enemy-spawn",
+        action="store_true",
+        help="spawn enemies at random positions instead of fixed positions",
+    )
 
     test_parser = subparsers.add_parser(
         "test",
@@ -275,6 +287,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="enable rendering during evaluation episodes",
     )
+    test_parser.add_argument(
+        "--random-enemy-spawn",
+        action="store_true",
+        help="spawn enemies at random positions instead of fixed positions",
+    )
 
     return parser
 
@@ -282,11 +299,12 @@ def _build_parser() -> argparse.ArgumentParser:
 def _run_game(args: argparse.Namespace) -> None:
     render = not args.no_render
     mode = args.mode
+    random_enemy_spawn = getattr(args, 'random_enemy_spawn', False)
 
     if mode == "play":
-        play_game(render=render)
+        play_game(render=render, random_enemy_spawn=random_enemy_spawn)
     elif mode == "demo":
-        run_demo(num_episodes=args.episodes, render=render)
+        run_demo(num_episodes=args.episodes, render=render, random_enemy_spawn=random_enemy_spawn)
     elif mode == "test":
         test_rl_interface()
     else:
@@ -302,6 +320,7 @@ def _run_agent_training(args: argparse.Namespace) -> None:
 
     configured_speed = args.speed if args.speed is not None else getattr(config, "GAME_SPEED", 1.0)
     effective_speed = 1.0 if args.render else configured_speed
+    random_enemy_spawn = getattr(args, 'random_enemy_spawn', False)
 
     trained_agent = train_agent(
         num_episodes=args.episodes,
@@ -309,6 +328,7 @@ def _run_agent_training(args: argparse.Namespace) -> None:
         model_path=model_path,
         auto_save=auto_save,
         speed_multiplier=effective_speed,
+        random_enemy_spawn=random_enemy_spawn,
     )
 
     if not args.skip_test_prompt:
@@ -320,6 +340,7 @@ def _run_agent_training(args: argparse.Namespace) -> None:
                 model_path=model_path,
                 render=True,
                 speed_multiplier=1.0,
+                random_enemy_spawn=random_enemy_spawn,
             )
 
 
@@ -327,11 +348,13 @@ def _run_agent_test(args: argparse.Namespace) -> None:
     model_path: Optional[Union[str, Path]] = None if args.no_model else args.model
     configured_speed = args.speed if args.speed is not None else getattr(config, "GAME_SPEED", 1.0)
     effective_speed = 1.0 if args.render else configured_speed
+    random_enemy_spawn = getattr(args, 'random_enemy_spawn', False)
     test_agent(
         num_episodes=args.episodes,
         model_path=model_path,
         render=args.render,
         speed_multiplier=effective_speed,
+        random_enemy_spawn=random_enemy_spawn,
     )
 
 

@@ -36,13 +36,15 @@ class HunterAssassinEnv(arcade.Window):
         - Distance to nearest enemy: small positive reward for getting closer
     """
     
-    def __init__(self, render_mode: bool = True, speed_multiplier: Optional[float] = None):
+    def __init__(self, render_mode: bool = True, speed_multiplier: Optional[float] = None, 
+                 random_enemy_spawn: bool = False, frame_skip: int = 10):
         """
         Initialize the game environment.
         
         Args:
             render_mode: If True, render the game. If False, run headless for training.
             speed_multiplier: Global speed multiplier (ignored when render_mode is True)
+            random_enemy_spawn: If True, spawn enemies at random positions instead of fixed positions
         """
         # Determine window size based on map if using JSON map
         screen_width = config.SCREEN_WIDTH
@@ -60,6 +62,8 @@ class HunterAssassinEnv(arcade.Window):
         super().__init__(screen_width, screen_height, 
                         config.SCREEN_TITLE, visible=render_mode)
         self.render_mode = render_mode
+        self.random_enemy_spawn = random_enemy_spawn
+        self.frame_skip = frame_skip
         
         # Store actual screen dimensions
         self.screen_width = screen_width
@@ -72,7 +76,8 @@ class HunterAssassinEnv(arcade.Window):
             configured_speed = 1.0
         if configured_speed <= 0:
             configured_speed = 1.0
-        self.speed_multiplier = 1.0 if render_mode else configured_speed
+        # Allow speed_multiplier to work even when rendering (user can control speed)
+        self.speed_multiplier = configured_speed
         
         # Set background color
         arcade.set_background_color(arcade.color.BLACK)
@@ -207,9 +212,15 @@ class HunterAssassinEnv(arcade.Window):
             "player_alive": self.player.alive if self.player else False,
         }
         
-        # Execute action
-        speed_scale = max(0.1, self.speed_multiplier)
+        # Execute action with frame skipping optimization
+        # Instead of looping, we do one large physics step
+        # This is much faster for headless training
         
+        # Calculate total speed scale for this step
+        # Base speed multiplier (e.g. 1.0) * frame skip (e.g. 10)
+        speed_scale = max(0.1, self.speed_multiplier) * self.frame_skip
+        
+        # Execute action
         if action in config.ACTIONS:
             dx, dy = config.ACTIONS[action]
             
@@ -231,6 +242,8 @@ class HunterAssassinEnv(arcade.Window):
         if self.game_started:
             for enemy in self.enemies:
                 if enemy.alive:
+                    # Pass the total speed scale to update_ai
+                    # This will scale movement and cooldowns appropriately
                     bullet = enemy.update_ai(
                         self.player, 
                         list(self.obstacles),
@@ -244,8 +257,14 @@ class HunterAssassinEnv(arcade.Window):
         
         # Update bullets
         bullets_to_remove = []
+        hit_player_this_step = False
+        
         for bullet in self.bullets:
-            should_remove = bullet.update(list(self.obstacles), speed_multiplier=speed_scale)
+            should_remove, hit_player = bullet.update(list(self.obstacles), speed_multiplier=speed_scale, player=self.player)
+            
+            if hit_player:
+                hit_player_this_step = True
+                
             if should_remove:
                 bullets_to_remove.append(bullet)
         
@@ -253,17 +272,13 @@ class HunterAssassinEnv(arcade.Window):
         for bullet in bullets_to_remove:
             self.bullets.remove(bullet)
         
-        # Check bullet hits on player
-        if self.player and self.player.alive:
-            for bullet in self.bullets[:]:  # Use slice to avoid modification during iteration
-                if bullet.check_hit_player(self.player):
-                    self.player.die()
-                    reward += config.DEATH_PENALTY
-                    done = True
-                    info["death"] = True
-                    info["hit_by_bullet"] = True
-                    bullet.active = False
-                    break
+        # Check bullet hits on player (handled in update now, but we process consequences here)
+        if hit_player_this_step and self.player and self.player.alive:
+            self.player.die()
+            reward += config.DEATH_PENALTY
+            done = True
+            info["death"] = True
+            info["hit_by_bullet"] = True
         
         # Update player attack animation
         if self.player and self.player.alive:
@@ -458,6 +473,9 @@ class HunterAssassinEnv(arcade.Window):
             from map_loader import load_map
             map_data = load_map(config.JSON_MAP_PATH)
         
+        # Store map data early so it's available for spawn position validation
+        self.map_data = map_data
+        
         # Update grid dimensions from map
         self.grid_width = map_data.size[0]
         self.grid_height = map_data.size[1]
@@ -481,14 +499,17 @@ class HunterAssassinEnv(arcade.Window):
         self.player = Player(player_x, player_y)
         
         # Create guards from map data
+        num_guards = len(map_data.guards)
         for guard_data in map_data.guards:
-            guard_tile_x, guard_tile_y = guard_data.pos
-            guard_x, guard_y = map_data.tile_to_world(guard_tile_x, guard_tile_y, config.TILE_SIZE)
+            if self.random_enemy_spawn:
+                # Find a random valid spawn position
+                guard_x, guard_y = self._find_valid_spawn_position(min_distance_from_player=150)
+            else:
+                # Use fixed position from map data
+                guard_tile_x, guard_tile_y = guard_data.pos
+                guard_x, guard_y = map_data.tile_to_world(guard_tile_x, guard_tile_y, config.TILE_SIZE)
             enemy = Enemy(guard_x, guard_y)
             self.enemies.append(enemy)
-        
-        # Store map data for objectives, hide spots, etc.
-        self.map_data = map_data
     
     def _generate_apartment_layout(self):
         """Generate the fixed apartment layout with player and enemies."""
@@ -512,7 +533,14 @@ class HunterAssassinEnv(arcade.Window):
         # Create enemies at fixed spawns with patrol routes
         enemy_spawns = layout.get_enemy_spawns(config.NUM_ENEMIES)
         for i, (enemy_x, enemy_y) in enumerate(enemy_spawns):
-            patrol_points = layout.get_enemy_patrol_routes(i)
+            if self.random_enemy_spawn:
+                # Find a random valid spawn position
+                enemy_x, enemy_y = self._find_valid_spawn_position(min_distance_from_player=150)
+                # Generate random patrol points for random spawn
+                patrol_points = self._generate_patrol_points(enemy_x, enemy_y)
+            else:
+                # Use fixed position from layout
+                patrol_points = layout.get_enemy_patrol_routes(i)
             enemy = Enemy(enemy_x, enemy_y, patrol_points)
             self.enemies.append(enemy)
     
@@ -547,16 +575,60 @@ class HunterAssassinEnv(arcade.Window):
     
     def _find_valid_spawn_position(self, min_distance_from_player: float = 0) -> Tuple[float, float]:
         """Find a valid spawn position that doesn't overlap with obstacles."""
-        max_attempts = 100
+        # Get enemy radius for proper collision checking
+        enemy_radius = getattr(config, 'GUARD_SIZE', getattr(config, 'ENEMY_SIZE', 20))
+        buffer = 5.0  # Additional buffer to prevent tight squeezes
+        collision_radius = enemy_radius + buffer
+        
+        max_attempts = 200  # Increased attempts for better chance of finding valid position
         for _ in range(max_attempts):
             x = random.randint(50, self.screen_width - 50)
             y = random.randint(50, self.screen_height - 50)
             
-            # Check obstacle collision
+            # Check if position is walkable (for JSON maps)
+            if hasattr(self, 'map_data') and self.map_data:
+                tile_x, tile_y = self.map_data.world_to_tile(x, y, config.TILE_SIZE)
+                # Check bounds
+                if (tile_x < 0 or tile_x >= self.map_data.size[0] or 
+                    tile_y < 0 or tile_y >= self.map_data.size[1]):
+                    continue
+                # Check if tile is walkable
+                if not self.map_data.is_walkable(tile_x, tile_y):
+                    continue
+                # Also check adjacent tiles to ensure enemy fits
+                too_close_to_wall = False
+                for dx in [-1, 0, 1]:
+                    for dy in [-1, 0, 1]:
+                        check_tile_x = tile_x + dx
+                        check_tile_y = tile_y + dy
+                        if (0 <= check_tile_x < self.map_data.size[0] and 
+                            0 <= check_tile_y < self.map_data.size[1]):
+                            if not self.map_data.is_walkable(check_tile_x, check_tile_y):
+                                # Adjacent tile is a wall, check if we're too close
+                                adj_world_x, adj_world_y = self.map_data.tile_to_world(
+                                    check_tile_x, check_tile_y, config.TILE_SIZE
+                                )
+                                dist_to_wall = get_distance(x, y, adj_world_x, adj_world_y)
+                                if dist_to_wall < collision_radius:
+                                    too_close_to_wall = True
+                                    break
+                    if too_close_to_wall:
+                        break
+                if too_close_to_wall:
+                    continue
+            
+            # Check obstacle collision using proper circle-rectangle collision detection
             valid = True
             for obstacle in self.obstacles:
-                if (obstacle.left - 30 <= x <= obstacle.right + 30 and
-                    obstacle.bottom - 30 <= y <= obstacle.top + 30):
+                # Calculate closest point on rectangle to the spawn point
+                closest_x = max(obstacle.left, min(x, obstacle.right))
+                closest_y = max(obstacle.bottom, min(y, obstacle.top))
+                
+                # Calculate distance from spawn point to closest point on obstacle
+                dist = get_distance(x, y, closest_x, closest_y)
+                
+                # If distance is less than collision radius, there's a collision
+                if dist < collision_radius:
                     valid = False
                     break
             
@@ -569,7 +641,49 @@ class HunterAssassinEnv(arcade.Window):
             if valid:
                 return x, y
         
-        # Fallback to center if no valid position found
+        # Fallback: try to find a position near center that's walkable
+        # This is better than just returning center which might be in a wall
+        center_x = self.screen_width / 2
+        center_y = self.screen_height / 2
+        for radius in range(50, min(self.screen_width, self.screen_height) // 2, 50):
+            for angle in range(0, 360, 30):
+                angle_rad = math.radians(angle)
+                x = center_x + math.cos(angle_rad) * radius
+                y = center_y + math.sin(angle_rad) * radius
+                x = max(50, min(self.screen_width - 50, x))
+                y = max(50, min(self.screen_height - 50, y))
+                
+                # Quick validation
+                if hasattr(self, 'map_data') and self.map_data:
+                    tile_x, tile_y = self.map_data.world_to_tile(x, y, config.TILE_SIZE)
+                    if (0 <= tile_x < self.map_data.size[0] and 
+                        0 <= tile_y < self.map_data.size[1] and
+                        self.map_data.is_walkable(tile_x, tile_y)):
+                        # Check obstacle collision
+                        collision = False
+                        for obstacle in self.obstacles:
+                            closest_x = max(obstacle.left, min(x, obstacle.right))
+                            closest_y = max(obstacle.bottom, min(y, obstacle.top))
+                            dist = get_distance(x, y, closest_x, closest_y)
+                            if dist < collision_radius:
+                                collision = True
+                                break
+                        if not collision:
+                            return x, y
+                else:
+                    # No map data, just check obstacles
+                    collision = False
+                    for obstacle in self.obstacles:
+                        closest_x = max(obstacle.left, min(x, obstacle.right))
+                        closest_y = max(obstacle.bottom, min(y, obstacle.top))
+                        dist = get_distance(x, y, closest_x, closest_y)
+                        if dist < collision_radius:
+                            collision = True
+                            break
+                    if not collision:
+                        return x, y
+        
+        # Last resort: return center (might be in a wall, but better than crashing)
         return self.screen_width / 2, self.screen_height / 2
     
     def _generate_patrol_points(self, start_x: float, start_y: float, 
